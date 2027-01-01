@@ -1,0 +1,171 @@
+name: Build ImmortalWrt x86_64
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'ImmortalWrt branch'
+        required: true
+        default: 'openwrt-25.12'
+        type: choice
+        options:
+          - openwrt-25.12
+          - openwrt-24.10
+      lan_ip:
+        description: 'Default LAN IP address'
+        required: true
+        default: '192.168.1.1'
+        type: string
+  schedule:
+    # Weekly build every Sunday at 03:00 Asia/Shanghai (Saturday 19:00 UTC)
+    - cron: '0 19 * * 6'
+
+permissions:
+  contents: write
+
+env:
+  REPO_URL: https://github.com/immortalwrt/immortalwrt.git
+  REPO_BRANCH: ${{ github.event.inputs.branch || 'openwrt-25.12' }}
+  LAN_IP: ${{ github.event.inputs.lan_ip || '192.168.1.1' }}
+  CONFIG_FILE: open.config
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-part2.sh
+  TZ: Asia/Shanghai
+  CCACHE_DIR: /workdir/.ccache
+  CCACHE_MAXSIZE: 3G
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Maximize free disk space and install dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd jq
+          sudo apt-get autoremove --purge -y
+          sudo apt-get clean
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /workdir/.ccache /workdir/dl
+          sudo chown -R "$USER:$GROUPS" /workdir
+          df -hT
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: /workdir/.ccache
+          key: ccache-${{ env.REPO_BRANCH }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ env.REPO_BRANCH }}-
+
+      - name: Restore dl download cache
+        uses: actions/cache@v4
+        with:
+          path: /workdir/dl
+          key: dl-${{ env.REPO_BRANCH }}-${{ github.run_id }}
+          restore-keys: |
+            dl-${{ env.REPO_BRANCH }}-
+
+      - name: Clone ImmortalWrt source
+        working-directory: /workdir
+        run: |
+          git clone --filter=blob:none --single-branch -b "$REPO_BRANCH" "$REPO_URL" openwrt
+          ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+
+      - name: Add custom feeds and packages (diy-part1)
+        run: |
+          chmod +x "$DIY_P1_SH"
+          cd openwrt
+          "$GITHUB_WORKSPACE/$DIY_P1_SH"
+
+      - name: Update and install feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          rm -rf feeds/packages/net/{xray-core,v2ray-geodata,sing-box,chinadns-ng,dns2socks,hysteria,ipt2socks,microsocks,naiveproxy,shadowsocks-rust,shadowsocksr-libev,simple-obfs,tcping,v2ray-plugin,xray-plugin,geoview,shadow-tls,smartdns}
+          rm -rf feeds/luci/applications/luci-app-passwall
+          ./scripts/feeds install -a
+
+      - name: Load config and run diy-part2
+        run: |
+          [ -d files ] && cp -r files openwrt/files
+          cp "$CONFIG_FILE" openwrt/.config
+          chmod +x "$DIY_P2_SH"
+          cd openwrt
+          "$GITHUB_WORKSPACE/$DIY_P2_SH"
+
+      - name: Generate defconfig and verify selected packages
+        run: |
+          cd openwrt
+          make defconfig
+          echo "=== Key config check ==="
+          grep -E "^CONFIG_(TARGET_x86_64|GRUB_IMAGES|GRUB_EFI_IMAGES|QCOW2_IMAGES|VMDK_IMAGES|VHDX_IMAGES|CCACHE|TARGET_ROOTFS_PARTSIZE|PACKAGE_luci-app-passwall|PACKAGE_luci-app-openclash|PACKAGE_luci-app-ddns|PACKAGE_ddns-scripts|PACKAGE_luci-theme-argon|PACKAGE_luci-app-ttyd)" .config || true
+
+      - name: Download package sources
+        run: |
+          cd openwrt
+          make download -j8
+          find /workdir/dl -size -1024c -exec ls -l {} \;
+          find /workdir/dl -size -1024c -exec rm -f {} \;
+          make download -j4
+
+      - name: Compile firmware
+        id: compile
+        run: |
+          cd openwrt
+          ccache -M "$CCACHE_MAXSIZE" || true
+          echo "Compiling with $(nproc) threads..."
+          make -j$(nproc) || make -j1 V=s
+          ccache -s || true
+          echo "FILE_DATE=$(date +'%Y%m%d-%H%M')" >> "$GITHUB_ENV"
+
+      - name: Check disk usage
+        if: always()
+        run: df -hT
+
+      - name: Organize firmware artifacts
+        id: organize
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/firmware"
+          cd openwrt/bin/targets/x86/64
+          rm -rf packages
+          cp -av * "$GITHUB_WORKSPACE/firmware/"
+          ls -lh "$GITHUB_WORKSPACE/firmware/"
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ImmortalWrt-x86_64-${{ env.REPO_BRANCH }}-${{ env.FILE_DATE }}
+          path: firmware
+          retention-days: 30
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: v${{ env.FILE_DATE }}
+          name: ImmortalWrt x86_64 (${{ env.REPO_BRANCH }}) - ${{ env.FILE_DATE }}
+          body: |
+            - **Source**: `immortalwrt/immortalwrt` (`${{ env.REPO_BRANCH }}`)
+            - **Target**: `x86_64` (BIOS + UEFI `combined*.img.gz`, plus `qcow2` / `vmdk` / `vhdx`)
+            - **Default LAN IP**: `${{ env.LAN_IP }}`
+            - **Included**:
+              - Full Passwall (`luci-app-passwall` + Xray / sing-box / Hysteria / NaiveProxy / SS-Rust / SSR / Shadow-TLS / SmartDNS / Geoview / Geodata)
+              - OpenClash (`luci-app-openclash` + pre-installed Meta/mihomo core & Geo databases)
+              - Dynamic DNS (`luci-app-ddns` + all `ddns-scripts-*` provider packages + IPv6 support)
+              - Utilities & UI: `luci-theme-argon`, `luci-app-ttyd`, `luci-app-upnp`, `luci-app-wol`, `luci-app-cpufreq`, `autocore`, `openssh-sftp-server`, `parted`, `resize2fs`, `cfdisk`, `r8125`/`r8126`/`r8127`
+          files: firmware/*
