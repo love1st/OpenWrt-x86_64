@@ -64,7 +64,7 @@ jobs:
           df -hT
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /workdir/.ccache
           key: ccache-${{ env.REPO_BRANCH }}-${{ github.run_id }}
@@ -72,7 +72,7 @@ jobs:
             ccache-${{ env.REPO_BRANCH }}-
 
       - name: Restore dl download cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /workdir/dl
           key: dl-${{ env.REPO_BRANCH }}-${{ github.run_id }}
@@ -95,6 +95,11 @@ jobs:
         run: |
           cd openwrt
           ./scripts/feeds update -a
+          rm -rf feeds/packages/lang/golang
+          git clone --depth=1 --filter=blob:none --sparse https://github.com/openwrt/packages.git /tmp/openwrt-pkg-go
+          git -C /tmp/openwrt-pkg-go sparse-checkout set lang/golang
+          mv /tmp/openwrt-pkg-go/lang/golang feeds/packages/lang/golang
+          rm -rf /tmp/openwrt-pkg-go
           rm -rf feeds/packages/net/{xray-core,v2ray-geodata,sing-box,chinadns-ng,dns2socks,hysteria,ipt2socks,microsocks,naiveproxy,shadowsocks-rust,shadowsocksr-libev,simple-obfs,tcping,v2ray-plugin,xray-plugin,geoview,shadow-tls,smartdns}
           rm -rf feeds/luci/applications/luci-app-passwall
           ./scripts/feeds install -a
@@ -135,6 +140,20 @@ jobs:
       - name: Check disk usage
         if: always()
         run: df -hT
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /workdir/.ccache
+          key: ccache-${{ env.REPO_BRANCH }}-${{ github.run_id }}
+
+      - name: Save dl download cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /workdir/dl
+          key: dl-${{ env.REPO_BRANCH }}-${{ github.run_id }}
 
       - name: Organize firmware artifacts
         id: organize
